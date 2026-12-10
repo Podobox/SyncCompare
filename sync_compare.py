@@ -8,13 +8,19 @@ Usage      : python sync_compare.py [dossier_gauche dossier_droite]
 
 Principe
 --------
+Rien n'est modifié sur le disque tant que tu n'as pas cliqué sur « Valider ».
+Chaque clic sur une flèche prépare une modification (copie ou suppression) :
+elle apparaît en violet / rouge et peut être annulée (Ctrl+Z) ou rétablie (Ctrl+Y).
+
 * Vert   : fichier le plus récent (l'autre côté est en orange)
 * Bleu   : élément présent d'un seul côté
-* Rouge  : conflit (même date mais contenu différent, ou fichier <-> dossier)
+* Rouge  : conflit (même date, contenu différent, ou fichier <-> dossier)
+* Violet : modification en attente (copie)
+* Rouge barré : suppression en attente
 * Gris   : identique
 
-Les flèches de la colonne centrale copient dans le sens indiqué. Sur un dossier,
-elles copient tout son contenu qui diffère. Rien n'est jamais supprimé.
+Pour un élément présent d'un seul côté, l'autre flèche (rouge au survol, avec une
+corbeille) prépare sa suppression.
 """
 from __future__ import annotations
 
@@ -26,15 +32,16 @@ import shutil
 import stat
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from typing import Callable, Optional
 
-from PySide6.QtCore import QEvent, QRect, QSettings, Qt, QThread, QUrl, Signal
+from PySide6.QtCore import QEvent, QRect, QSettings, QSize, Qt, QThread, QUrl, Signal
 from PySide6.QtGui import (
     QAction, QBrush, QColor, QDesktopServices, QFont, QFontDatabase, QIcon,
-    QKeySequence, QPainter, QPalette, QPen, QPixmap, QTextCharFormat, QTextCursor,
+    QKeySequence, QPainter, QPainterPath, QPalette, QPen, QPixmap,
+    QTextCharFormat, QTextCursor,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QDialog, QFileDialog,
@@ -51,6 +58,7 @@ DEFAULT_IGNORE = ("Thumbs.db, desktop.ini, .DS_Store, $RECYCLE.BIN, "
 TIME_TOLERANCE = 2.0          # FAT/exFAT arrondissent les dates à 2 s
 CASE_INSENSITIVE = sys.platform in ("win32", "darwin")
 COPY_CHUNK = 1024 * 1024
+JOB_WEIGHT = 64 * 1024        # poids d'une opération dans la barre de progression
 MAX_DIFF_BYTES = 5 * 1024 * 1024
 
 
@@ -70,6 +78,7 @@ class Status(Enum):
     DIFFERENT = "different"      # même date, contenu différent
     MISMATCH = "mismatch"        # fichier d'un côté, dossier de l'autre
     CHILDREN = "children"        # dossier commun dont le contenu diffère
+    DELETED = "deleted"          # supprimé des deux côtés (en attente)
 
 
 @dataclass
@@ -85,12 +94,20 @@ class Node:
 
 
 class Entry:
-    """Un élément comparé (fichier ou dossier) présent à gauche et/ou à droite."""
-    __slots__ = ("key", "left", "right", "is_dir", "mismatch", "cmp", "status",
-                 "parent", "children", "counts", "item")
+    """Un élément comparé (fichier ou dossier) présent à gauche et/ou à droite.
+
+    left / right représentent l'état *virtuel* (modifications en attente incluses).
+    pl / pr : modification en attente côté gauche / droit
+              (None | "create" | "replace" | "delete").
+    dl / dr : nœud supprimé en attente (pour pouvoir l'afficher barré).
+    """
+    __slots__ = ("key", "base", "left", "right", "is_dir", "mismatch", "cmp",
+                 "status", "parent", "children", "counts", "item",
+                 "pl", "pr", "dl", "dr")
 
     def __init__(self, key: str, left: Optional[Node], right: Optional[Node]):
         self.key = key
+        self.base = left or right
         self.left = left
         self.right = right
         self.mismatch = False
@@ -99,17 +116,19 @@ class Entry:
         self.status = Status.IDENTICAL
         self.parent: Optional[Entry] = None
         self.children: list[Entry] = []
-        # [gauche→droite sûrs, g→d risqués, d→g sûrs, d→g risqués, nb de différences]
-        self.counts = [0, 0, 0, 0, 0]
+        # [g→d sûrs, g→d risqués, d→g sûrs, d→g risqués, différences, en attente]
+        self.counts = [0, 0, 0, 0, 0, 0]
         self.item = None
+        self.pl = self.pr = None
+        self.dl = self.dr = None
 
     @property
     def name(self) -> str:
-        return (self.left or self.right).name
+        return self.base.name
 
     @property
     def rel(self) -> str:
-        return (self.left or self.right).rel
+        return self.base.rel
 
     def depth(self) -> int:
         return 0 if self.key == "" else self.key.count("/") + 1
@@ -117,6 +136,33 @@ class Entry:
     def can(self, direction: str) -> bool:
         return (self.counts[0] + self.counts[1] > 0) if direction == "LR" \
             else (self.counts[2] + self.counts[3] > 0)
+
+    def deletable(self, side: str) -> bool:
+        """Élément présent d'un seul côté : on peut le supprimer de ce côté."""
+        if self.mismatch or not self.key:
+            return False
+        return self.status is (Status.ONLY_LEFT if side == "L" else Status.ONLY_RIGHT)
+
+    @property
+    def pending(self) -> bool:
+        return bool(self.pl or self.pr)
+
+
+def button_action(e: Entry, which: str) -> Optional[str]:
+    """Action du bouton gauche (« L », flèche ←) ou droit (« R », flèche →).
+
+    LR / RL : copier ; DL / DR : supprimer à gauche / à droite."""
+    if which == "L":
+        if e.can("RL"):
+            return "RL"
+        if e.deletable("L"):
+            return "DL"
+    else:
+        if e.can("LR"):
+            return "LR"
+        if e.deletable("R"):
+            return "DR"
+    return None
 
 
 def norm_key(rel: str) -> str:
@@ -213,6 +259,8 @@ def aggregate(entries: dict[str, Entry]) -> None:
     for e in sorted(entries.values(), key=lambda x: x.depth(), reverse=True):
         if e.mismatch:
             e.status = Status.MISMATCH
+        elif e.left is None and e.right is None:
+            e.status = Status.DELETED
         elif e.left and not e.right:
             e.status = Status.ONLY_LEFT
         elif e.right and not e.left:
@@ -221,10 +269,10 @@ def aggregate(entries: dict[str, Entry]) -> None:
             e.status = e.cmp
         else:
             e.status = Status.IDENTICAL
-        c = [0, 0, 0, 0, 0]
+        c = [0, 0, 0, 0, 0, 0]
         if e.is_dir and e.children:
             for ch in e.children:
-                for i in range(5):
+                for i in range(6):
                     c[i] += ch.counts[i]
             if e.left and e.right:
                 e.status = Status.CHILDREN if c[4] else Status.IDENTICAL
@@ -242,6 +290,8 @@ def aggregate(entries: dict[str, Entry]) -> None:
                 c[1], c[3], c[4] = 1, 1, 1
             elif s is Status.MISMATCH:
                 c[4] = 1
+            if e.pending:
+                c[5] = 1
         e.counts = c
 
 
@@ -291,13 +341,13 @@ def build_entries(lnodes: dict[str, Node], rnodes: dict[str, Node], lroot: str,
     return entries
 
 
-# ── Plan de copie ───────────────────────────────────────────────────────────
+# ── Plan d'opérations ───────────────────────────────────────────────────────
 @dataclass
 class Job:
-    kind: str            # "file" | "mkdir"
-    direction: str       # "LR" | "RL"
+    kind: str            # "file" | "mkdir" | "delete"
+    direction: str       # "LR" | "RL" | "DL" | "DR"
     src: str
-    dst: str
+    dst: str             # pour "delete" : le chemin à supprimer
     dst_rel: str
     size: int
     dst_size: int
@@ -310,7 +360,7 @@ def dest_rel(e: Entry, side: str) -> str:
     node = getattr(e, side)
     if node:
         return node.rel
-    name = (e.left or e.right).name
+    name = e.base.name
     p = e.parent
     if p is None or p.key == "":
         return name
@@ -355,6 +405,93 @@ def plan_jobs(selection: list[Entry], direction: str, lroot: str, rroot: str,
     return jobs
 
 
+def plan_deletes(selection: list[Entry], lroot: str, rroot: str) -> list[Job]:
+    """Suppression des éléments présents d'un seul côté (dossier = tout son contenu)."""
+    picked = [e for e in selection if e.deletable("L") or e.deletable("R")]
+    ids = {id(e) for e in picked}
+    jobs: list[Job] = []
+    for e in picked:
+        a, covered = e.parent, False
+        while a is not None and a.key != "":
+            if id(a) in ids:
+                covered = True
+                break
+            a = a.parent
+        if covered:
+            continue
+        left = e.deletable("L")
+        node = e.left if left else e.right
+        if node is None or not node.rel:
+            continue
+        root = lroot if left else rroot
+        jobs.append(Job("delete", "DL" if left else "DR", "", abs_path(root, node.rel),
+                        node.rel, 0, 0, False, True, e))
+    jobs.sort(key=lambda j: (j.entry.key, j.direction))
+    return jobs
+
+
+def subtree(e: Entry) -> list[Entry]:
+    out, stack = [], [e]
+    while stack:
+        x = stack.pop()
+        out.append(x)
+        stack.extend(x.children)
+    return out
+
+
+def touched_entries(jobs: list[Job]) -> list[Entry]:
+    seen: dict[int, Entry] = {}
+    for j in jobs:
+        for x in (subtree(j.entry) if j.kind == "delete" else [j.entry]):
+            seen[id(x)] = x
+    return list(seen.values())
+
+
+def apply_virtual(jobs: list[Job]) -> None:
+    """Applique les opérations au modèle en mémoire (rien n'est écrit sur le disque)."""
+    for j in jobs:
+        e = j.entry
+        if j.kind == "delete":
+            left = j.direction == "DL"
+            for x in subtree(e):
+                node = x.left if left else x.right
+                if node is None:
+                    continue
+                if left:
+                    x.dl, x.left, x.pl = node, None, "delete"
+                else:
+                    x.dr, x.right, x.pr = node, None, "delete"
+        else:
+            lr = j.direction == "LR"
+            src = e.left if lr else e.right
+            node = Node(j.dst_rel, e.is_dir, 0 if e.is_dir else src.size,
+                        0.0 if e.is_dir else src.mtime)
+            flag = "replace" if j.overwrite else "create"
+            if lr:
+                e.right, e.pr, e.dr = node, flag, None
+            else:
+                e.left, e.pl, e.dl = node, flag, None
+            if not e.is_dir:
+                e.cmp = Status.IDENTICAL
+
+
+def snapshot(entries: list[Entry]) -> list[tuple]:
+    return [(e, e.left, e.right, e.cmp, e.pl, e.pr, e.dl, e.dr) for e in entries]
+
+
+def restore(snap: list[tuple]) -> None:
+    for e, l, r, c, pl, pr, dl, dr in snap:
+        e.left, e.right, e.cmp, e.pl, e.pr, e.dl, e.dr = l, r, c, pl, pr, dl, dr
+
+
+@dataclass
+class Action:
+    label: str
+    jobs: list
+    before: list = field(default_factory=list)
+    after: list = field(default_factory=list)
+
+
 # ════════════════════════════════════════════════════════════════════════════
 #  Threads
 # ════════════════════════════════════════════════════════════════════════════
@@ -396,6 +533,7 @@ class ScanWorker(QThread):
 
 
 class CopyWorker(QThread):
+    """Exécute réellement les opérations validées (copies, dossiers, suppressions)."""
     progress = Signal(int, str)
     finished_jobs = Signal(list)        # [(Job, erreur|None)]
 
@@ -404,22 +542,27 @@ class CopyWorker(QThread):
         self.jobs = jobs
         self._cancel = False
         self._last = 0.0
+        self._done = 0
+        self._total = 1
 
     def cancel(self):
         self._cancel = True
 
     def run(self):
-        total = sum(j.size for j in self.jobs) or 1
-        done = 0
+        self._total = sum(j.size + JOB_WEIGHT for j in self.jobs) or 1
         results: list[tuple[Job, Optional[str]]] = []
         for idx, job in enumerate(self.jobs):
             if self._cancel:
                 break
             try:
+                self._tick(idx, job, force=True)
                 if job.kind == "mkdir":
                     os.makedirs(job.dst, exist_ok=True)
+                elif job.kind == "delete":
+                    self._delete(job)
                 else:
-                    done = self._copy_file(job, done, total, idx)
+                    self._copy_file(job, idx)
+                self._done += JOB_WEIGHT
                 results.append((job, None))
             except Cancelled:
                 break
@@ -427,17 +570,37 @@ class CopyWorker(QThread):
                 results.append((job, str(exc)))
         self.finished_jobs.emit(results)
 
-    def _tick(self, done: int, total: int, idx: int, job: Job, force=False):
+    def _tick(self, idx: int, job: Job, force=False):
         now = time.monotonic()
         if force or now - self._last > 0.05:
             self._last = now
-            self.progress.emit(int(done * 1000 / total),
-                               f"{idx + 1} / {len(self.jobs)}  —  {job.entry.name}")
+            verb = "Suppression" if job.kind == "delete" else "Copie"
+            self.progress.emit(min(1000, int(self._done * 1000 / self._total)),
+                               f"{verb}  {idx + 1} / {len(self.jobs)}  —  {job.entry.name}")
 
-    def _copy_file(self, job: Job, done: int, total: int, idx: int) -> int:
+    @staticmethod
+    def _delete(job: Job):
+        p = job.dst
+        if not os.path.lexists(p):
+            return
+        if os.path.isdir(p) and not os.path.islink(p):
+            def fix(func, path, _exc):
+                os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
+                func(path)
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(p, onexc=fix)
+            else:
+                shutil.rmtree(p, onerror=fix)
+        else:
+            try:
+                os.remove(p)
+            except PermissionError:
+                os.chmod(p, stat.S_IREAD | stat.S_IWRITE)
+                os.remove(p)
+
+    def _copy_file(self, job: Job, idx: int):
         os.makedirs(os.path.dirname(job.dst), exist_ok=True)
         tmp = job.dst + ".syncpart"      # copie atomique : jamais de fichier à moitié écrit
-        self._tick(done, total, idx, job, force=True)
         try:
             with open(job.src, "rb") as fs, open(tmp, "wb") as fd:
                 while True:
@@ -447,8 +610,8 @@ class CopyWorker(QThread):
                     if not buf:
                         break
                     fd.write(buf)
-                    done += len(buf)
-                    self._tick(done, total, idx, job)
+                    self._done += len(buf)
+                    self._tick(idx, job)
             st = os.stat(job.src)
             try:
                 shutil.copymode(job.src, tmp)
@@ -466,7 +629,6 @@ class CopyWorker(QThread):
             except OSError:
                 pass
             raise
-        return done
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -510,11 +672,14 @@ C_GREEN = QColor(46, 160, 67, 90)
 C_AMBER = QColor(219, 148, 38, 75)
 C_BLUE = QColor(56, 139, 253, 75)
 C_RED = QColor(218, 54, 51, 85)
+C_PEND = QColor(140, 100, 235, 85)      # copie en attente
+C_DEL = QColor(218, 54, 51, 120)        # suppression en attente
 
 # statut -> (teinte gauche, teinte droite, teinte état, gras gauche, gras droite)
 STATUS_STYLE = {
     Status.IDENTICAL: (None, None, None, False, False),
     Status.CHILDREN: (None, None, None, False, False),
+    Status.DELETED: (None, None, None, False, False),
     Status.ONLY_LEFT: (C_BLUE, None, C_BLUE, False, False),
     Status.ONLY_RIGHT: (None, C_BLUE, C_BLUE, False, False),
     Status.LEFT_NEWER: (C_GREEN, C_AMBER, C_GREEN, True, False),
@@ -552,7 +717,8 @@ ROLE_TINT = 0x0101
 
 BTN_W, BTN_GAP = 30, 6
 BTN_COLORS = {"good": QColor(46, 160, 67), "warn": QColor(212, 140, 24),
-              "mixed": QColor(77, 124, 200)}
+              "mixed": QColor(77, 124, 200), "del": QColor(218, 54, 51)}
+DEL_REST = QColor(218, 54, 51, 170)
 
 
 def dot_icon(color: QColor, size: int = 12) -> QIcon:
@@ -567,8 +733,37 @@ def dot_icon(color: QColor, size: int = 12) -> QIcon:
     return QIcon(pm)
 
 
+def history_icon(kind: str, color: QColor) -> QIcon:
+    """Flèche courbe « annuler » (←) ou « rétablir » (→)."""
+    icon = QIcon()
+    for mode, alpha in ((QIcon.Mode.Normal, 255), (QIcon.Mode.Disabled, 80)):
+        pm = QPixmap(48, 48)
+        pm.setDevicePixelRatio(2)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        c = QColor(color)
+        c.setAlpha(alpha)
+        p.setPen(QPen(c, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                      Qt.PenJoinStyle.RoundJoin))
+        if kind == "redo":
+            p.translate(24, 0)
+            p.scale(-1, 1)
+        path = QPainterPath()
+        path.moveTo(6, 10)
+        path.lineTo(14, 10)
+        path.cubicTo(22, 10, 22, 19, 14, 19)
+        path.lineTo(8, 19)
+        p.drawPath(path)
+        p.drawLine(6, 10, 10, 6)
+        p.drawLine(6, 10, 10, 14)
+        p.end()
+        icon.addPixmap(pm, mode)
+    return icon
+
+
 def button_rects(cell: QRect) -> tuple[QRect, QRect]:
-    """(bouton ← « droite vers gauche », bouton → « gauche vers droite »)."""
+    """(bouton ← « gauche », bouton → « droite »)."""
     h = min(cell.height() - 6, 22)
     x0 = cell.center().x() - (BTN_W * 2 + BTN_GAP) // 2
     y = cell.center().y() - h // 2
@@ -586,7 +781,15 @@ def button_style(e: Entry, d: str) -> str:
     return "mixed"
 
 
-def action_tooltip(e: Entry, d: str) -> str:
+def action_tooltip(e: Entry, act: str) -> str:
+    if act in ("DL", "DR"):
+        where = "à gauche" if act == "DL" else "à droite"
+        if e.is_dir:
+            return (f"Supprimer ce dossier {where} "
+                    f"({plural(e.counts[4], 'élément', 'éléments')})\n"
+                    "Appliqué seulement après « Valider »")
+        return f"Supprimer ce fichier {where}\nAppliqué seulement après « Valider »"
+    d = act
     frm, to = ("gauche", "droite") if d == "LR" else ("droite", "gauche")
     safe, risky = (e.counts[0], e.counts[1]) if d == "LR" else (e.counts[2], e.counts[3])
     n = safe + risky
@@ -601,6 +804,46 @@ def action_tooltip(e: Entry, d: str) -> str:
     if e.status in (Status.ONLY_LEFT, Status.ONLY_RIGHT):
         return f"Copier vers la {to} (nouveau fichier)"
     return f"Remplacer la version de {to} par la version plus récente de {frm}"
+
+
+def state_text(e: Entry) -> tuple[str, Optional[QColor]]:
+    """Texte et teinte de la colonne « État »."""
+    if e.pending:
+        parts = []
+        if e.pr == "create":
+            parts.append("Sera copié vers la droite")
+        elif e.pr == "replace":
+            parts.append("Sera remplacé à droite")
+        elif e.pr == "delete":
+            parts.append("Sera supprimé à droite")
+        if e.pl == "create":
+            parts.append("Sera copié vers la gauche")
+        elif e.pl == "replace":
+            parts.append("Sera remplacé à gauche")
+        elif e.pl == "delete":
+            parts.append("Sera supprimé à gauche")
+        tint = C_DEL if "delete" in (e.pl, e.pr) else C_PEND
+        return "● " + " · ".join(parts), tint
+    s = e.status
+    parts = []
+    if s is Status.CHILDREN:
+        parts.append(plural(e.counts[4], "différence", "différences"))
+    if e.is_dir and e.counts[5]:
+        parts.append(f"● {e.counts[5]} en attente")
+    if parts:
+        return "  ·  ".join(parts), None
+    text = {
+        Status.IDENTICAL: "Identique",
+        Status.ONLY_LEFT: "Seulement à gauche",
+        Status.ONLY_RIGHT: "Seulement à droite",
+        Status.DIFFERENT: "Contenu différent, même date",
+        Status.MISMATCH: "Dossier d'un côté, fichier de l'autre",
+        Status.DELETED: "Supprimé",
+    }.get(s, "")
+    if s in (Status.LEFT_NEWER, Status.RIGHT_NEWER):
+        side = "Gauche" if s is Status.LEFT_NEWER else "Droite"
+        text = f"{side} plus récent (+{fmt_delta(e.left.mtime - e.right.mtime)})"
+    return text, STATUS_STYLE[s][2]
 
 
 def apply_theme(app: QApplication, dark: bool) -> None:
@@ -636,6 +879,7 @@ STYLESHEET = """
 QFrame#card { background: palette(base); border: 1px solid palette(mid); border-radius: 10px; }
 QLabel#caption { font-weight: 600; }
 QLabel#hint { color: palette(placeholder-text); }
+QLabel#pending { color: #8b6fe0; font-weight: 600; }
 QLineEdit { padding: 6px 8px; border: 1px solid palette(mid); border-radius: 6px; background: palette(base); }
 QLineEdit:focus { border-color: #2f81f7; }
 QLineEdit[invalid="true"] { border-color: #da3633; }
@@ -645,6 +889,12 @@ QPushButton:disabled { color: palette(placeholder-text); }
 QPushButton#primary { background: #2f81f7; color: white; border: none; font-weight: 600; padding: 7px 20px; }
 QPushButton#primary:hover { background: #1f6feb; }
 QPushButton#danger { background: #da3633; color: white; border: none; font-weight: 600; padding: 7px 20px; }
+QPushButton#validate { background: #2ea043; color: white; border: none; font-weight: 700; padding: 8px 26px; }
+QPushButton#validate:hover { background: #2c974b; }
+QPushButton#validate:disabled { background: palette(midlight); color: palette(placeholder-text); }
+QToolButton#hist { padding: 4px 8px; border-radius: 6px; border: 1px solid palette(mid); background: palette(button); }
+QToolButton#hist:hover { background: palette(midlight); border-color: #2f81f7; }
+QToolButton#hist:disabled { background: transparent; border-color: palette(midlight); }
 QToolButton#plain::menu-indicator { subcontrol-position: right center; right: 6px; }
 QToolButton#chip { padding: 4px 11px; border-radius: 13px; border: 1px solid palette(mid); background: transparent; }
 QToolButton#chip:checked { background: rgba(47,129,247,0.20); border-color: #2f81f7; }
@@ -731,6 +981,11 @@ class RowDelegate(QStyledItemDelegate):
         if index.column() == COL_ACT:
             self._paint_buttons(painter, option, index)
 
+    @staticmethod
+    def _pen(color: QColor) -> QPen:
+        return QPen(color, 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                    Qt.PenJoinStyle.RoundJoin)
+
     def _paint_buttons(self, painter, option, index):
         key = index.data(ROLE_KEY)
         e = self.view.entries.get(key) if key else None
@@ -739,34 +994,60 @@ class RowDelegate(QStyledItemDelegate):
         rl, lr = button_rects(option.rect)
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        for d, rect in (("RL", rl), ("LR", lr)):
-            style = button_style(e, d)
-            hover = self.view.hover == (key, d)
-            if style == "off":
-                pen = QPen(QColor(128, 133, 140, 70), 2, Qt.PenStyle.SolidLine,
-                           Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        for which, rect in (("L", rl), ("R", lr)):
+            act = button_action(e, which)
+            hover = act is not None and self.view.hover == (key, act)
+            cx, cy = rect.center().x(), rect.center().y()
+            if act is None:
+                painter.setPen(self._pen(QColor(128, 133, 140, 70)))
+                self._arrow(painter, which, cx, cy)
+            elif act in ("DL", "DR"):
+                if hover:                       # rouge + corbeille
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(BTN_COLORS["del"].lighter(110))
+                    painter.drawRoundedRect(rect, 6, 6)
+                    painter.setPen(QPen(QColor(255, 255, 255), 1.7, Qt.PenStyle.SolidLine,
+                                        Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    self._trash(painter, cx, cy)
+                else:                           # flèche rouge discrète au repos
+                    painter.setPen(self._pen(DEL_REST))
+                    self._arrow(painter, which, cx, cy)
             else:
+                style = button_style(e, act)
                 col = BTN_COLORS[style]
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(col.lighter(118) if hover else col)
                 painter.drawRoundedRect(rect, 6, 6)
-                pen = QPen(QColor(255, 255, 255), 2, Qt.PenStyle.SolidLine,
-                           Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
-            painter.setPen(pen)
-            cx, cy, L = rect.center().x(), rect.center().y(), 7
-            if d == "LR":
-                painter.drawLine(cx - L, cy, cx + L, cy)
-                painter.drawLine(cx + L, cy, cx + L - 5, cy - 5)
-                painter.drawLine(cx + L, cy, cx + L - 5, cy + 5)
-            else:
-                painter.drawLine(cx - L, cy, cx + L, cy)
-                painter.drawLine(cx - L, cy, cx - L + 5, cy - 5)
-                painter.drawLine(cx - L, cy, cx - L + 5, cy + 5)
+                painter.setPen(self._pen(QColor(255, 255, 255)))
+                self._arrow(painter, which, cx, cy)
         painter.restore()
+
+    @staticmethod
+    def _arrow(p: QPainter, which: str, cx: int, cy: int, L: int = 7):
+        p.drawLine(cx - L, cy, cx + L, cy)
+        if which == "R":
+            p.drawLine(cx + L, cy, cx + L - 5, cy - 5)
+            p.drawLine(cx + L, cy, cx + L - 5, cy + 5)
+        else:
+            p.drawLine(cx - L, cy, cx - L + 5, cy - 5)
+            p.drawLine(cx - L, cy, cx - L + 5, cy + 5)
+
+    @staticmethod
+    def _trash(p: QPainter, cx: int, cy: int):
+        p.drawLine(cx - 6, cy - 4, cx + 6, cy - 4)           # couvercle
+        p.drawLine(cx - 2, cy - 6, cx + 2, cy - 6)           # poignée
+        body = QPainterPath()                                # corps
+        body.moveTo(cx - 4.5, cy - 2)
+        body.lineTo(cx - 3.6, cy + 6)
+        body.lineTo(cx + 3.6, cy + 6)
+        body.lineTo(cx + 4.5, cy - 2)
+        p.drawPath(body)
+        p.drawLine(cx, cy, cx, cy + 4)
 
 
 class DiffTree(QTreeWidget):
-    copyRequested = Signal(object, str)         # entry, "LR" | "RL"
+    actionRequested = Signal(object, str)       # entry, "LR" | "RL" | "DL" | "DR"
 
     def __init__(self):
         super().__init__()
@@ -784,7 +1065,7 @@ class DiffTree(QTreeWidget):
         hdr.setStretchLastSection(False)
         hdr.setSectionResizeMode(COL_NAME, QHeaderView.ResizeMode.Stretch)
         for col, w in ((COL_SIZE_L, 84), (COL_DATE_L, 150), (COL_ACT, 92),
-                       (COL_DATE_R, 150), (COL_SIZE_R, 84), (COL_STATE, 250)):
+                       (COL_DATE_R, 150), (COL_SIZE_R, 84), (COL_STATE, 260)):
             hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
             hdr.resizeSection(col, w)
         hdr.setSectionResizeMode(COL_ACT, QHeaderView.ResizeMode.Fixed)
@@ -797,10 +1078,11 @@ class DiffTree(QTreeWidget):
         if e is None:
             return None
         rl, lr = button_rects(self.visualRect(idx))
-        if rl.contains(pos) and e.can("RL"):
-            return e, "RL"
-        if lr.contains(pos) and e.can("LR"):
-            return e, "LR"
+        for which, rect in (("L", rl), ("R", lr)):
+            if rect.contains(pos):
+                act = button_action(e, which)
+                if act:
+                    return e, act
         return None
 
     def mouseMoveEvent(self, ev):
@@ -832,7 +1114,8 @@ class DiffTree(QTreeWidget):
             h = self.hit(ev.position().toPoint())
             press, self._press = self._press, None
             if h and (h[0].key, h[1]) == press:
-                self.copyRequested.emit(h[0], h[1])
+                self.hover = None
+                self.actionRequested.emit(h[0], h[1])
             ev.accept()
             return
         super().mouseReleaseEvent(ev)
@@ -875,7 +1158,7 @@ class DiffDialog(QDialog):
         lay.addWidget(view, 1)
         try:
             a, b = self._load(lpath), self._load(rpath)
-        except ValueError as exc:
+        except (ValueError, OSError) as exc:
             view.setPlainText(str(exc))
             return
         cur = view.textCursor()
@@ -917,30 +1200,55 @@ class DiffDialog(QDialog):
 #  Fenêtre principale
 # ════════════════════════════════════════════════════════════════════════════
 class MainWindow(QMainWindow):
+    BASE_TITLE = f"{APP_NAME} — Comparateur de dossiers"
+
     def __init__(self):
         super().__init__()
-        self.setWindowTitle(f"{APP_NAME} — Comparateur de dossiers")
-        self.resize(1280, 780)
+        self.setWindowTitle(self.BASE_TITLE)
+        self.resize(1280, 800)
         self.settings = QSettings(APP_NAME, APP_NAME)
         self.entries: dict[str, Entry] = {}
         self.root: Optional[Entry] = None
         self.left_root = self.right_root = ""
         self.scan_worker: Optional[ScanWorker] = None
         self.copy_worker: Optional[CopyWorker] = None
+        self.undo_stack: list[Action] = []
+        self.redo_stack: list[Action] = []
         self.icons = QFileIconProvider()
         self.icon_dir = self.icons.icon(QFileIconProvider.IconType.Folder)
         self.icon_file = self.icons.icon(QFileIconProvider.IconType.File)
         self._build_ui()
         self._build_menus()
         self._load_settings()
+        self.update_history_ui()
 
     # ── construction de l'interface ────────────────────────────────────────
     def _build_ui(self):
         central = QWidget()
         self.setCentralWidget(central)
         v = QVBoxLayout(central)
-        v.setContentsMargins(14, 12, 14, 8)
+        v.setContentsMargins(14, 10, 14, 8)
         v.setSpacing(10)
+
+        # barre d'historique (haut gauche)
+        self.hist = QWidget()
+        hh = QHBoxLayout(self.hist)
+        hh.setContentsMargins(0, 0, 0, 0)
+        hh.setSpacing(6)
+        self.undo_btn, self.redo_btn = QToolButton(), QToolButton()
+        for b in (self.undo_btn, self.redo_btn):
+            b.setObjectName("hist")
+            b.setIconSize(QSize(22, 22))
+            b.setFixedSize(40, 32)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+        hint = QLabel("Rien n'est modifié sur le disque avant d'avoir cliqué sur « Valider ».")
+        hint.setObjectName("hint")
+        hh.addWidget(self.undo_btn)
+        hh.addWidget(self.redo_btn)
+        hh.addSpacing(8)
+        hh.addWidget(hint)
+        hh.addStretch(1)
+        v.addWidget(self.hist)
 
         # chemins
         self.card = QFrame()
@@ -1023,7 +1331,7 @@ class MainWindow(QMainWindow):
         self.tree = DiffTree()
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self.on_context_menu)
-        self.tree.copyRequested.connect(self.on_copy_requested)
+        self.tree.actionRequested.connect(self.on_action_requested)
         self.tree.itemDoubleClicked.connect(self.on_double_click)
         self.empty = QLabel("Choisissez deux dossiers puis cliquez sur « Comparer ».")
         self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1045,24 +1353,32 @@ class MainWindow(QMainWindow):
         self.btn_to_right = QPushButton("Copier la sélection vers la droite  →")
         self.sync_btn = QToolButton()
         self.sync_btn.setObjectName("plain")
-        self.sync_btn.setText("⇄  Synchroniser tout…")
+        self.sync_btn.setText("⇄  Préparer une synchronisation…")
         self.sync_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.summary = QLabel("")
+        self.pending_lbl = QLabel("")
+        self.pending_lbl.setObjectName("pending")
+        self.validate_btn = QPushButton("✔  Valider")
+        self.validate_btn.setObjectName("validate")
+        self.validate_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         h.addWidget(self.btn_to_left)
         h.addWidget(self.btn_to_right)
         h.addWidget(self.sync_btn)
         h.addStretch(1)
-        h.addWidget(self.summary)
+        h.addWidget(self.pending_lbl)
+        h.addSpacing(6)
+        h.addWidget(self.validate_btn)
         v.addWidget(self.bottom)
 
         # barre d'état
         self.status_lbl = QLabel("")
+        self.summary = QLabel("")
         self.progress = QProgressBar()
         self.progress.setRange(0, 0)
         self.progress.setFixedWidth(160)
         self.progress.setTextVisible(False)
         self.progress.hide()
         self.statusBar().addWidget(self.status_lbl, 1)
+        self.statusBar().addPermanentWidget(self.summary)
         self.statusBar().addPermanentWidget(self.progress)
 
         # connexions
@@ -1070,14 +1386,17 @@ class MainWindow(QMainWindow):
         b_r.clicked.connect(lambda: self.browse(self.right_edit))
         self.left_edit.folderDropped.connect(lambda _p: self.auto_compare())
         self.right_edit.folderDropped.connect(lambda _p: self.auto_compare())
-        self.left_edit.textChanged.connect(lambda: self.validate(self.left_edit))
-        self.right_edit.textChanged.connect(lambda: self.validate(self.right_edit))
+        self.left_edit.textChanged.connect(lambda: self.validate_path(self.left_edit))
+        self.right_edit.textChanged.connect(lambda: self.validate_path(self.right_edit))
         self.left_edit.returnPressed.connect(self.start_compare)
         self.right_edit.returnPressed.connect(self.start_compare)
         self.swap_btn.clicked.connect(self.swap_sides)
         self.compare_btn.clicked.connect(self.start_compare)
         self.btn_to_right.clicked.connect(lambda: self.copy_selection("LR"))
         self.btn_to_left.clicked.connect(lambda: self.copy_selection("RL"))
+        self.undo_btn.clicked.connect(self.undo)
+        self.redo_btn.clicked.connect(self.redo)
+        self.validate_btn.clicked.connect(self.validate_changes)
         self.tree.itemSelectionChanged.connect(self.update_buttons)
         self.update_buttons()
 
@@ -1092,9 +1411,29 @@ class MainWindow(QMainWindow):
         m_file.addSeparator()
         m_file.addAction(act_quit)
 
+        m_edit = mb.addMenu("&Édition")
+        self.act_undo = QAction("Annuler", self)
+        self.act_undo.setShortcut(QKeySequence("Ctrl+Z"))
+        self.act_redo = QAction("Rétablir", self)
+        self.act_redo.setShortcuts([QKeySequence("Ctrl+Y"), QKeySequence("Ctrl+Shift+Z")])
+        self.act_validate = QAction("Valider les modifications", self)
+        self.act_validate.setShortcut(QKeySequence("Ctrl+S"))
+        self.act_delete = QAction("Supprimer la sélection (éléments d'un seul côté)", self)
+        self.act_delete.setShortcut(QKeySequence("Delete"))
+        self.act_undo.triggered.connect(self.undo)
+        self.act_redo.triggered.connect(self.redo)
+        self.act_validate.triggered.connect(self.validate_changes)
+        self.act_delete.triggered.connect(self.delete_selection)
+        for a in (self.act_undo, self.act_redo):
+            m_edit.addAction(a)
+        m_edit.addSeparator()
+        m_edit.addAction(self.act_delete)
+        m_edit.addSeparator()
+        m_edit.addAction(self.act_validate)
+
         self.sync_actions = [
-            QAction("→  Copier tout vers la droite (nouveaux + plus récents)", self),
-            QAction("←  Copier tout vers la gauche (nouveaux + plus récents)", self),
+            QAction("→  Tout copier vers la droite (nouveaux + plus récents)", self),
+            QAction("←  Tout copier vers la gauche (nouveaux + plus récents)", self),
             QAction("⇄  Fusionner dans les deux sens (le plus récent gagne)", self),
         ]
         self.sync_actions[0].triggered.connect(lambda: self.sync_all("LR"))
@@ -1111,8 +1450,10 @@ class MainWindow(QMainWindow):
         self.act_dark.toggled.connect(self.set_dark)
         act_find = QAction("Filtrer par nom", self, shortcut=QKeySequence("Ctrl+F"))
         act_find.triggered.connect(lambda: (self.search.setFocus(), self.search.selectAll()))
-        act_right = QAction("Copier la sélection vers la droite", self, shortcut=QKeySequence("Ctrl+Right"))
-        act_left = QAction("Copier la sélection vers la gauche", self, shortcut=QKeySequence("Ctrl+Left"))
+        act_right = QAction("Préparer la copie de la sélection vers la droite", self,
+                            shortcut=QKeySequence("Ctrl+Right"))
+        act_left = QAction("Préparer la copie de la sélection vers la gauche", self,
+                           shortcut=QKeySequence("Ctrl+Left"))
         act_right.triggered.connect(lambda: self.copy_selection("LR"))
         act_left.triggered.connect(lambda: self.copy_selection("RL"))
         m_view.addAction(self.act_dark)
@@ -1131,10 +1472,13 @@ class MainWindow(QMainWindow):
         geo = self.settings.value("geometry")
         if geo:
             self.restoreGeometry(geo)
-        self.validate(self.left_edit)
-        self.validate(self.right_edit)
+        self.validate_path(self.left_edit)
+        self.validate_path(self.right_edit)
 
     def closeEvent(self, ev):
+        if self.undo_stack and not self._confirm_discard():
+            ev.ignore()
+            return
         for w in (self.scan_worker, self.copy_worker):
             if w and w.isRunning():
                 w.cancel()
@@ -1153,12 +1497,13 @@ class MainWindow(QMainWindow):
         apply_theme(app, dark)
         app.setStyleSheet("")            # force le recalcul des couleurs palette(...)
         app.setStyleSheet(STYLESHEET)
+        self.update_history_ui()
         if self.root:
             self.build_tree()
             self.apply_filter()
 
     # ── chemins ────────────────────────────────────────────────────────────
-    def validate(self, edit: PathEdit):
+    def validate_path(self, edit: PathEdit):
         txt = edit.text().strip()
         bad = bool(txt) and not os.path.isdir(txt)
         if edit.property("invalid") != bad:
@@ -1190,9 +1535,22 @@ class MainWindow(QMainWindow):
         if compare:
             self.start_compare()
 
+    def _confirm_discard(self) -> bool:
+        n = self.root.counts[5] if self.root else len(self.undo_stack)
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Modifications en attente")
+        box.setText(f"{plural(n, 'modification en attente sera abandonnée', 'modifications en attente seront abandonnées')}."
+                    "\nElles n'ont pas été validées : rien n'a été modifié sur le disque.")
+        stay = box.addButton("Revenir", QMessageBox.ButtonRole.RejectRole)
+        drop = box.addButton("Abandonner", QMessageBox.ButtonRole.DestructiveRole)
+        box.setDefaultButton(stay)
+        box.exec()
+        return box.clickedButton() is drop
+
     # ── comparaison ────────────────────────────────────────────────────────
     def set_busy(self, busy: bool):
-        for w in (self.card, self.opts, self.bottom, self.tree):
+        for w in (self.card, self.opts, self.bottom, self.tree, self.hist):
             w.setEnabled(not busy)
         self.progress.setVisible(busy)
         self.compare_btn.setText("✖  Annuler" if busy else "🔍  Comparer   (F5)")
@@ -1213,6 +1571,12 @@ class MainWindow(QMainWindow):
         if os.path.realpath(left) == os.path.realpath(right):
             QMessageBox.warning(self, APP_NAME, "Les deux dossiers choisis sont identiques.")
             return
+        if self.undo_stack and not self._confirm_discard():
+            self.left_edit.setText(self.left_root)      # on revient à la comparaison en cours
+            self.right_edit.setText(self.right_root)
+            return
+        self.undo_stack.clear()
+        self.redo_stack.clear()
         self.left_root, self.right_root = left, right
         w = ScanWorker(left, right, parse_ignore(self.ignore_edit.text()), self.deep_check.isChecked())
         w.progress.connect(self.status_lbl.setText)
@@ -1241,6 +1605,7 @@ class MainWindow(QMainWindow):
         self.build_tree()
         self.tree.expandAll()
         self.apply_filter()
+        self.update_history_ui()
         self.status_lbl.setText(
             "Comparaison terminée" + (f"  ·  ⚠ {plural(len(errors), 'élément illisible', 'éléments illisibles')}"
                                        if errors else ""))
@@ -1273,53 +1638,56 @@ class MainWindow(QMainWindow):
 
     def fill_item(self, e: Entry):
         it = e.item
+        if it is None:
+            return
+        pend = e.pending
+        gone = e.left is None and e.right is None
         it.setText(COL_NAME, e.name)
         it.setIcon(COL_NAME, self.icon_dir if e.is_dir else self.icon_file)
         tip = []
-        if e.left:
-            tip.append("Gauche : " + abs_path(self.left_root, e.left.rel))
-        if e.right:
-            tip.append("Droite : " + abs_path(self.right_root, e.right.rel))
+        if e.left or e.dl:
+            tip.append("Gauche : " + abs_path(self.left_root, (e.left or e.dl).rel))
+        if e.right or e.dr:
+            tip.append("Droite : " + abs_path(self.right_root, (e.right or e.dr).rel))
         it.setToolTip(COL_NAME, "\n".join(tip))
 
-        s = e.status
-        tl, tr, ts, bl, br = STATUS_STYLE[s]
+        f = it.font(COL_NAME)
+        f.setBold(False)
+        f.setItalic(pend)
+        f.setStrikeOut(gone)
+        it.setFont(COL_NAME, f)
+
+        tl, tr, _ts, bl, br = STATUS_STYLE[e.status]
         right_al = int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        for node, cs, cd, tint, bold in ((e.left, COL_SIZE_L, COL_DATE_L, tl, bl),
-                                         (e.right, COL_SIZE_R, COL_DATE_R, tr, br)):
+        for node, flag, tint, bold, cs, cd in (
+                (e.left or e.dl, e.pl, tl, bl, COL_SIZE_L, COL_DATE_L),
+                (e.right or e.dr, e.pr, tr, br, COL_SIZE_R, COL_DATE_R)):
+            strike = False
+            if flag in ("create", "replace"):
+                tint, bold = C_PEND, False
+            elif flag == "delete":
+                tint, bold, strike = C_DEL, False, True
             file_node = node is not None and not node.is_dir
             it.setText(cs, fmt_size(node.size) if file_node else "")
             it.setText(cd, fmt_date(node.mtime) if file_node else "")
             it.setTextAlignment(cs, right_al)
             for col in (cs, cd):
                 it.setData(col, ROLE_TINT, tint)
-                f = it.font(col)
-                f.setBold(bold)
-                it.setFont(col, f)
+                ff = it.font(col)
+                ff.setBold(bold)
+                ff.setStrikeOut(strike)
+                ff.setItalic(flag in ("create", "replace"))
+                it.setFont(col, ff)
 
-        state = ""
-        if s is Status.IDENTICAL:
-            state = "Identique"
-        elif s is Status.ONLY_LEFT:
-            state = "Seulement à gauche"
-        elif s is Status.ONLY_RIGHT:
-            state = "Seulement à droite"
-        elif s in (Status.LEFT_NEWER, Status.RIGHT_NEWER):
-            side = "Gauche" if s is Status.LEFT_NEWER else "Droite"
-            state = f"{side} plus récent (+{fmt_delta(e.left.mtime - e.right.mtime)})"
-        elif s is Status.DIFFERENT:
-            state = "Contenu différent, même date"
-        elif s is Status.MISMATCH:
-            state = "Dossier d'un côté, fichier de l'autre"
-        elif s is Status.CHILDREN:
-            state = plural(e.counts[4], "différence", "différences")
-        it.setText(COL_STATE, state)
-        it.setData(COL_STATE, ROLE_TINT, ts)
+        text, tint = state_text(e)
+        it.setText(COL_STATE, text)
+        it.setData(COL_STATE, ROLE_TINT, tint)
         it.setData(COL_ACT, ROLE_TINT, None)
 
         dim = QBrush(QApplication.palette().color(QPalette.ColorRole.PlaceholderText))
+        faded = e.status is Status.IDENTICAL and not pend and not e.counts[5]
         for col in range(7):
-            it.setData(col, Qt.ItemDataRole.ForegroundRole, dim if s is Status.IDENTICAL else None)
+            it.setData(col, Qt.ItemDataRole.ForegroundRole, dim if faded else None)
 
     def refresh_entries(self, touched: list[Entry]):
         seen: dict[int, Entry] = {}
@@ -1335,6 +1703,7 @@ class MainWindow(QMainWindow):
         self.tree.viewport().update()
         self.update_stats()
         self.apply_filter()
+        self.update_buttons()
 
     def apply_filter(self, *_):
         if not self.root:
@@ -1363,27 +1732,34 @@ class MainWindow(QMainWindow):
                 if self._filter_entry(c, allowed, text):
                     vis = True
         else:
-            vis = GROUP_OF[e.status] in allowed and (not text or text in e.rel.casefold())
-        e.item.setHidden(not vis)
+            # une modification en attente reste toujours visible
+            shown = e.pending or GROUP_OF.get(e.status) in allowed
+            vis = shown and (not text or text in e.rel.casefold())
+        if e.item is not None:
+            e.item.setHidden(not vis)
         return vis
 
     def update_stats(self):
         counts = {c.group: 0 for c in self.chips}
         for e in self.entries.values():
-            if e.key and not e.is_dir:
-                counts[GROUP_OF[e.status]] += 1
+            g = GROUP_OF.get(e.status)
+            if e.key and not e.is_dir and g:
+                counts[g] += 1
         for c in self.chips:
             c.set_count(counts[c.group])
         c = self.root.counts
         self.summary.setText(
             f"→ {c[0] + c[1]} à copier vers la droite    ← {c[2] + c[3]} vers la gauche    "
             f"⚠ {plural(counts['conflict'], 'conflit', 'conflits')}    "
-            f"✓ {plural(counts['identical'], 'identique', 'identiques')}")
+            f"✓ {plural(counts['identical'], 'identique', 'identiques')}   ")
 
     def update_buttons(self):
         sel = self.selected_entries()
-        self.btn_to_right.setEnabled(any(e.can("LR") for e in sel))
-        self.btn_to_left.setEnabled(any(e.can("RL") for e in sel))
+        busy = bool(self.copy_worker and self.copy_worker.isRunning())
+        self.btn_to_right.setEnabled(not busy and any(e.can("LR") for e in sel))
+        self.btn_to_left.setEnabled(not busy and any(e.can("RL") for e in sel))
+        if hasattr(self, "act_delete"):          # les menus sont construits après l'UI
+            self.act_delete.setEnabled(any(e.deletable("L") or e.deletable("R") for e in sel))
 
     def selected_entries(self) -> list[Entry]:
         out = []
@@ -1392,6 +1768,119 @@ class MainWindow(QMainWindow):
             if e:
                 out.append(e)
         return out
+
+    # ── historique (annuler / rétablir) ────────────────────────────────────
+    def update_history_ui(self):
+        n = self.root.counts[5] if self.root else 0
+        pending = bool(self.undo_stack)
+        self.validate_btn.setEnabled(pending)
+        self.validate_btn.setText(f"✔  Valider  ({n})" if n else "✔  Valider")
+        self.pending_lbl.setVisible(pending)
+        if pending:
+            self.pending_lbl.setText(
+                f"● {plural(n, 'modification en attente', 'modifications en attente')}"
+                "  —  rien n'est encore appliqué")
+        self.setWindowTitle(("● " if pending else "") + self.BASE_TITLE)
+
+        color = QApplication.palette().color(QPalette.ColorRole.WindowText)
+        self.undo_btn.setIcon(history_icon("undo", color))
+        self.redo_btn.setIcon(history_icon("redo", color))
+        self.undo_btn.setEnabled(bool(self.undo_stack))
+        self.redo_btn.setEnabled(bool(self.redo_stack))
+        self.act_undo.setEnabled(bool(self.undo_stack))
+        self.act_redo.setEnabled(bool(self.redo_stack))
+        self.undo_btn.setToolTip(f"Annuler : {self.undo_stack[-1].label}   (Ctrl+Z)"
+                                 if self.undo_stack else "Rien à annuler   (Ctrl+Z)")
+        self.redo_btn.setToolTip(f"Rétablir : {self.redo_stack[-1].label}   (Ctrl+Y)"
+                                 if self.redo_stack else "Rien à rétablir   (Ctrl+Y)")
+        self.validate_btn.setToolTip("Appliquer toutes les modifications en attente sur le disque   (Ctrl+S)")
+
+    def _busy_copy(self) -> bool:
+        return bool(self.copy_worker and self.copy_worker.isRunning())
+
+    def stage(self, label: str, jobs: list[Job]):
+        """Prépare des opérations : modèle mis à jour en mémoire, disque intact."""
+        if not jobs or self._busy_copy():
+            if not jobs:
+                self.statusBar().showMessage("Il n'y a rien à faire pour cette sélection.", 4000)
+            return
+        touched = touched_entries(jobs)
+        before = snapshot(touched)
+        apply_virtual(jobs)
+        aggregate(self.entries)
+        self.undo_stack.append(Action(label, jobs, before, snapshot(touched)))
+        self.redo_stack.clear()
+        self.refresh_entries(touched)
+        self.update_history_ui()
+
+    def undo(self):
+        if not self.undo_stack or self._busy_copy():
+            return
+        a = self.undo_stack.pop()
+        restore(a.before)
+        aggregate(self.entries)
+        self.redo_stack.append(a)
+        self.refresh_entries([s[0] for s in a.before])
+        self.update_history_ui()
+        self.statusBar().showMessage(f"Annulé : {a.label}", 4000)
+
+    def redo(self):
+        if not self.redo_stack or self._busy_copy():
+            return
+        a = self.redo_stack.pop()
+        restore(a.after)
+        aggregate(self.entries)
+        self.undo_stack.append(a)
+        self.refresh_entries([s[0] for s in a.after])
+        self.update_history_ui()
+        self.statusBar().showMessage(f"Rétabli : {a.label}", 4000)
+
+    # ── préparation des copies / suppressions ──────────────────────────────
+    @staticmethod
+    def _dir_word(d: str) -> str:
+        return "droite" if d in ("LR", "DR") else "gauche"
+
+    def on_action_requested(self, e: Entry, act: str):
+        if act in ("LR", "RL"):
+            self.stage(f"Copier « {e.name} » vers la {self._dir_word(act)}",
+                       plan_jobs([e], act, self.left_root, self.right_root))
+        else:
+            self.stage_delete([e])
+
+    def copy_selection(self, direction: str):
+        sel = self.selected_entries()
+        if not sel:
+            return
+        n = len(sel)
+        what = f"« {sel[0].name} »" if n == 1 else plural(n, "élément", "éléments")
+        self.stage(f"Copier {what} vers la {self._dir_word(direction)}",
+                   plan_jobs(sel, direction, self.left_root, self.right_root))
+
+    def delete_selection(self):
+        sel = self.selected_entries()
+        if sel:
+            self.stage_delete(sel)
+
+    def stage_delete(self, entries: list[Entry]):
+        jobs = plan_deletes(entries, self.left_root, self.right_root)
+        if not jobs:
+            return
+        if len(jobs) == 1:
+            label = f"Supprimer « {jobs[0].entry.name} » à {'gauche' if jobs[0].direction == 'DL' else 'droite'}"
+        else:
+            label = f"Supprimer {plural(len(jobs), 'élément', 'éléments')}"
+        self.stage(label, jobs)
+
+    def sync_all(self, mode: str):
+        if not self.root:
+            return
+        jobs: list[Job] = []
+        for d in (("LR", "RL") if mode == "BOTH" else (mode,)):
+            jobs += plan_jobs([self.root], d, self.left_root, self.right_root, only_safe=True)
+        jobs.sort(key=lambda j: (j.entry.key, j.direction))
+        label = {"LR": "Tout copier vers la droite", "RL": "Tout copier vers la gauche",
+                 "BOTH": "Fusionner dans les deux sens"}[mode]
+        self.stage(label, jobs)
 
     # ── menu contextuel, ouverture, diff ───────────────────────────────────
     def on_context_menu(self, pos):
@@ -1406,15 +1895,18 @@ class MainWindow(QMainWindow):
         a_l.setEnabled(any(x.can("RL") for x in sel))
         a_r.triggered.connect(lambda: self.copy_selection("LR"))
         a_l.triggered.connect(lambda: self.copy_selection("RL"))
+        a_d = m.addAction("🗑  Supprimer (éléments d'un seul côté)")
+        a_d.setEnabled(any(x.deletable("L") or x.deletable("R") for x in sel))
+        a_d.triggered.connect(self.delete_selection)
         if len(sel) == 1:
             m.addSeparator()
             if not e.is_dir and e.left and e.right and not e.mismatch and e.status is not Status.IDENTICAL:
                 m.addAction("Voir les différences…").triggered.connect(lambda: self.show_diff(e))
-            if e.left:
+            if e.left and not e.pending:
                 m.addAction("Ouvrir à gauche").triggered.connect(lambda: self.open_path(self.left_root, e.left))
                 m.addAction("Afficher le dossier (gauche)").triggered.connect(
                     lambda: self.open_path(self.left_root, e.left, parent=True))
-            if e.right:
+            if e.right and not e.pending:
                 m.addAction("Ouvrir à droite").triggered.connect(lambda: self.open_path(self.right_root, e.right))
                 m.addAction("Afficher le dossier (droite)").triggered.connect(
                     lambda: self.open_path(self.right_root, e.right, parent=True))
@@ -1428,55 +1920,50 @@ class MainWindow(QMainWindow):
 
     def on_double_click(self, item, column):
         e = self.entries.get(item.data(COL_NAME, ROLE_KEY))
-        if e and not e.is_dir and e.left and e.right and not e.mismatch and e.status is not Status.IDENTICAL:
+        if e and not e.is_dir and e.left and e.right and not e.mismatch \
+                and not e.pending and e.status is not Status.IDENTICAL:
             self.show_diff(e)
 
     def show_diff(self, e: Entry):
         DiffDialog(e, abs_path(self.left_root, e.left.rel),
                    abs_path(self.right_root, e.right.rel), self).exec()
 
-    # ── copie ──────────────────────────────────────────────────────────────
-    def on_copy_requested(self, entry: Entry, direction: str):
-        self.run_jobs(plan_jobs([entry], direction, self.left_root, self.right_root), direction)
-
-    def copy_selection(self, direction: str):
-        sel = self.selected_entries()
-        if sel:
-            self.run_jobs(plan_jobs(sel, direction, self.left_root, self.right_root), direction)
-
-    def sync_all(self, mode: str):
-        if not self.root:
-            return
-        jobs: list[Job] = []
-        for d in (("LR", "RL") if mode == "BOTH" else (mode,)):
-            jobs += plan_jobs([self.root], d, self.left_root, self.right_root, only_safe=True)
-        jobs.sort(key=lambda j: (j.entry.key, j.direction))
-        self.run_jobs(jobs, mode)
-
-    def _confirm(self, jobs: list[Job], mode: str) -> bool:
+    # ── validation : application réelle sur le disque ──────────────────────
+    def _confirm(self, jobs: list[Job]) -> bool:
         files = [j for j in jobs if j.kind == "file"]
+        dels = [j for j in jobs if j.kind == "delete"]
+        n_risky = sum(1 for j in files if j.risky)
+        if not dels and not n_risky:
+            return True                      # simples copies : le clic sur Valider suffit
         total = sum(j.size for j in files)
         n_over = sum(1 for j in files if j.overwrite)
-        n_risky = sum(1 for j in files if j.risky)
-        where = {"LR": "vers la droite", "RL": "vers la gauche"}.get(mode, "dans les deux sens")
-        lines = [f"{plural(len(files), 'fichier', 'fichiers')} ({fmt_size(total)}) à copier {where}."]
-        if n_over:
-            lines.append(f"• {plural(n_over, 'remplace', 'remplacent')} un fichier existant")
+        lines = []
+        if files:
+            lines.append(f"{plural(len(files), 'fichier', 'fichiers')} à copier ({fmt_size(total)})"
+                         + (f", dont {n_over} remplacent un fichier existant." if n_over else "."))
         if n_risky:
-            lines.append(f"⚠ {plural(n_risky, 'écrase', 'écrasent')} une version plus récente ou de contenu différent !")
+            lines.append(f"⚠ {plural(n_risky, 'écrase', 'écrasent')} une version plus récente ou de contenu différent.")
+        if dels:
+            lines.append(f"🗑 {plural(len(dels), 'élément sera supprimé', 'éléments seront supprimés')} "
+                         "définitivement (les dossiers avec tout leur contenu).")
         box = QMessageBox(self)
-        box.setIcon(QMessageBox.Icon.Warning if n_risky else QMessageBox.Icon.Question)
-        box.setWindowTitle("Confirmer la copie")
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Valider les modifications")
         box.setText("\n".join(lines))
-        arrows = {"LR": "→", "RL": "←"}
-        detail = [f"{arrows[j.direction]}  {j.entry.rel}{'   ⚠' if j.risky else ''}" for j in files[:400]]
-        if len(files) > 400:
-            detail.append(f"… et {len(files) - 400} autres")
+        box.setInformativeText("Cette opération est définitive.")
+        detail = []
+        for j in jobs[:400]:
+            if j.kind == "file":
+                detail.append(f"{'→' if j.direction == 'LR' else '←'}  {j.entry.rel}{'   ⚠' if j.risky else ''}")
+            elif j.kind == "delete":
+                detail.append(f"🗑  {j.entry.rel}   ({'gauche' if j.direction == 'DL' else 'droite'})")
+        if len(jobs) > 400:
+            detail.append(f"… et {len(jobs) - 400} autres")
         if detail:
             box.setDetailedText("\n".join(detail))
-        ok = box.addButton("Copier", QMessageBox.ButtonRole.AcceptRole)
+        ok = box.addButton("Appliquer", QMessageBox.ButtonRole.AcceptRole)
         cancel = box.addButton("Annuler", QMessageBox.ButtonRole.RejectRole)
-        box.setDefaultButton(cancel if n_risky else ok)
+        box.setDefaultButton(cancel)
         box.exec()
         return box.clickedButton() is ok
 
@@ -1499,70 +1986,82 @@ class MainWindow(QMainWindow):
                 return False
         return True
 
-    def run_jobs(self, jobs: list[Job], mode: str):
-        if self.copy_worker and self.copy_worker.isRunning():
+    def validate_changes(self):
+        if self._busy_copy() or not self.undo_stack:
             return
-        if not jobs:
-            QMessageBox.information(self, APP_NAME, "Il n'y a rien à copier.")
-            return
-        files = [j for j in jobs if j.kind == "file"]
-        if (len(files) > 1 or any(j.risky for j in files)) and not self._confirm(jobs, mode):
-            return
-        if not self._enough_space(jobs):
+        jobs = [j for a in self.undo_stack for j in a.jobs]
+        if not self._confirm(jobs) or not self._enough_space(jobs):
             return
         dlg = QProgressDialog("Préparation…", "Annuler", 0, 1000, self)
-        dlg.setWindowTitle("Copie en cours")
+        dlg.setWindowTitle("Application des modifications")
         dlg.setWindowModality(Qt.WindowModality.WindowModal)
         dlg.setMinimumDuration(0)
         dlg.setAutoClose(False)
         dlg.setAutoReset(False)
-        dlg.setMinimumWidth(420)
+        dlg.setMinimumWidth(440)
         dlg.setValue(0)
         w = CopyWorker(jobs)
         w.progress.connect(lambda v, t: (dlg.setValue(v), dlg.setLabelText(t)))
         dlg.canceled.connect(w.cancel)
-        w.finished_jobs.connect(lambda res: self._on_copy_done(res, dlg, len(jobs)))
+        w.finished_jobs.connect(lambda res: self._on_validate_done(res, dlg, len(jobs)))
         self.copy_worker = w
+        self.update_buttons()
         w.start()
 
-    def _on_copy_done(self, results: list, dlg: QProgressDialog, total: int):
+    def _on_validate_done(self, results: list, dlg: QProgressDialog, total: int):
+        if self.copy_worker:
+            self.copy_worker.wait()
         try:
             dlg.canceled.disconnect()
         except (RuntimeError, TypeError):
             pass
         dlg.close()
         dlg.deleteLater()
-        touched: list[Entry] = []
-        errors: list[str] = []
-        for job, err in results:
-            if err:
-                errors.append(f"{job.src}\n    → {err}")
-                continue
-            e = job.entry
-            try:
-                st = os.stat(job.dst)
-            except OSError as exc:
-                errors.append(f"{job.dst}\n    → {exc}")
-                continue
-            node = Node(job.dst_rel, e.is_dir, 0 if e.is_dir else st.st_size,
-                        0.0 if e.is_dir else st.st_mtime)
-            setattr(e, "right" if job.direction == "LR" else "left", node)
-            if not e.is_dir and e.left and e.right:
-                e.cmp = compare_files(e.left, e.right, self.left_root, self.right_root, False)
-            touched.append(e)
-        aggregate(self.entries)
-        self.refresh_entries(touched)
+        errors = [f"{j.dst}\n    → {err}" for j, err in results if err]
+        changed: dict[int, Entry] = {}
+        for a in self.undo_stack:
+            for snap in a.after:
+                changed[id(snap[0])] = snap[0]
+        ok = len(results) == total and not errors
+        self.undo_stack.clear()            # on ne peut plus revenir avant la validation
+        self.redo_stack.clear()
+        if ok:
+            self._commit_local(list(changed.values()))
+            self.status_lbl.setText(f"✔ {plural(total, 'opération appliquée', 'opérations appliquées')}")
+        else:
+            if errors:
+                box = QMessageBox(QMessageBox.Icon.Warning, APP_NAME,
+                                  f"{plural(len(errors), 'opération a échoué', 'opérations ont échoué')}.",
+                                  parent=self)
+                box.setDetailedText("\n".join(errors[:300]))
+                box.exec()
+            self.status_lbl.setText("Validation interrompue : nouvelle comparaison…")
+            self.start_compare()           # on relit l'état réel du disque
+        self.update_history_ui()
         self.update_buttons()
-        done = len(touched)
-        msg = f"{plural(done, 'élément copié', 'éléments copiés')}"
-        if done + len(errors) < total and not errors:
-            msg += f"  (copie interrompue, {total - done} restants)"
-        self.status_lbl.setText(msg)
-        if errors:
-            box = QMessageBox(QMessageBox.Icon.Warning, APP_NAME,
-                              f"{plural(len(errors), 'copie a échoué', 'copies ont échoué')}.", parent=self)
-            box.setDetailedText("\n".join(errors[:300]))
-            box.exec()
+
+    def _commit_local(self, changed: list[Entry]):
+        """Les modifications sont réelles : on fige le modèle et on retire les éléments supprimés."""
+        gone = [e for e in changed if e.left is None and e.right is None]
+        gone_ids = {id(e) for e in gone}
+        for e in changed:
+            e.pl = e.pr = e.dl = e.dr = None
+        parents: dict[int, Entry] = {}
+        for e in gone:
+            p = e.parent
+            if p is not None:
+                if e in p.children:
+                    p.children.remove(e)
+                parents[id(p)] = p
+            if e.item is not None:
+                holder = e.item.parent() or self.tree.invisibleRootItem()
+                holder.removeChild(e.item)
+                e.item = None
+            self.entries.pop(e.key, None)
+        aggregate(self.entries)
+        keep = [e for e in changed if id(e) not in gone_ids]
+        keep += [p for p in parents.values() if id(p) not in gone_ids and p.key]
+        self.refresh_entries(keep)
 
 
 # ════════════════════════════════════════════════════════════════════════════
